@@ -13,7 +13,9 @@ resource "aws_iam_role" "external_secrets" {
 }
 
 # Read-only, and only the secrets it can be asked to sync: the astra_app login
-# the app uses, and the RDS master secret (kept for rolling the app back to it).
+# the app uses, the RDS master secret (kept for rolling the app back to it),
+# the astra_mlflow login MLflow's backend store uses, and the astra_ml_reader
+# login the Training CronJob uses.
 data "aws_iam_policy_document" "external_secrets" {
   statement {
     effect = "Allow"
@@ -25,6 +27,10 @@ data "aws_iam_policy_document" "external_secrets" {
       aws_db_instance.mysql.master_user_secret[0].secret_arn,
       # The astra_app login the application actually uses (28-db-app-user.tf).
       aws_secretsmanager_secret.db_app_credentials.arn,
+      # MLflow's backend-store login (32-mlflow.tf).
+      aws_secretsmanager_secret.mlflow_db_credentials.arn,
+      # The Training CronJob's read-only login (33-ml-reader.tf).
+      aws_secretsmanager_secret.ml_reader_credentials.arn,
     ]
   }
 }

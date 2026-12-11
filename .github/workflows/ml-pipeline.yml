@@ -1,0 +1,419 @@
+name: ML Pipeline Build and Push
+
+on:
+  push:
+    branches: [develop, main]
+    paths:
+      - "ml/trainer/**"
+      - "ml/inference/**"
+      - "ml/drift-monitor/**"
+      - ".github/workflows/ml-pipeline.yml"
+  # Lets either image be rebuilt without a code change - same reason as
+  # web-app-deploy.yml's workflow_dispatch: a cluster architecture change (or
+  # an mlflow/scikit-learn version bump upstream) can need a rebuild with no
+  # pending code change to trigger one.
+  workflow_dispatch:
+
+permissions:
+  id-token: write # Required for OIDC (ECR push)
+  contents: read
+
+env:
+  ENVIRONMENT: ${{ github.ref == 'refs/heads/main' && 'production' || 'development' }}
+
+jobs:
+  # test-trainer and test-inference are the "test · validate data/schema"
+  # stages of the ML pipeline (ASTRA-Architecture-MLOps-A3). Both block their
+  # own build: a push whose feature columns don't match the real OeeSummary
+  # schema, or whose logic fails its tests, never reaches the registry. Each
+  # runs independently and only over its own changed paths, via dorny/paths-filter,
+  # so an inference-only change doesn't wait on (or need) the trainer's tests.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      trainer: ${{ steps.filter.outputs.trainer }}
+      inference: ${{ steps.filter.outputs.inference }}
+      drift-monitor: ${{ steps.filter.outputs.drift-monitor }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            trainer:
+              - 'ml/trainer/**'
+            inference:
+              - 'ml/inference/**'
+            drift-monitor:
+              - 'ml/drift-monitor/**'
+
+  test-trainer:
+    needs: changes
+    if: needs.changes.outputs.trainer == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: ml/trainer/requirements-dev.txt
+
+      - name: Install dependencies
+        working-directory: ml/trainer
+        run: pip install -r requirements-dev.txt
+
+      - name: Run tests
+        working-directory: ml/trainer
+        run: pytest tests/ -v
+
+      - name: Install Snyk CLI
+        uses: snyk/actions/setup@master
+
+      # Same posture as web-app-deploy.yml's dependency/code scans: reports
+      # findings without blocking a class-project pipeline.
+      - name: Snyk dependency scan
+        working-directory: ml/trainer
+        continue-on-error: true
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: snyk test --severity-threshold=high --file=requirements.txt --package-manager=pip
+
+      - name: Snyk Code scan
+        working-directory: ml/trainer
+        continue-on-error: true
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: snyk code test --severity-threshold=high
+
+  build-trainer:
+    needs: test-trainer
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+
+    # Same per-environment lock pattern as web-app-deploy.yml - a develop
+    # push and a main push must never race each other's image tag.
+    concurrency:
+      group: ml-trainer-${{ github.ref == 'refs/heads/main' && 'production' || 'development' }}
+      cancel-in-progress: false
+
+    env:
+      ECR_REPOSITORY: astra-eks-${{ github.ref == 'refs/heads/main' && 'production' || 'development' }}-ml-trainer
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ github.ref == 'refs/heads/main' && vars.OIDC_ROLE_PRODUCTION || vars.OIDC_ROLE_DEVELOPMENT }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Login to ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Install Snyk CLI
+        uses: snyk/actions/setup@master
+
+      # Two tags: :<sha> for a traceable, immutable record of exactly what
+      # was built, and :latest because the Training CronJob
+      # (ASTRA_argocd envs/development/ml-training/cronjob.yaml) references
+      # :latest and relies on Kubernetes pulling a fresh image on its next
+      # scheduled run rather than a GitOps commit pinning a new tag. This
+      # repository is MUTABLE for exactly this reason (30-mlops-ecr.tf) -
+      # unlike the app and ml-inference repos, which stay IMMUTABLE.
+      - name: Build image
+        id: image
+        env:
+          REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+        run: |
+          IMAGE_SHA="$REGISTRY/$ECR_REPOSITORY:${{ github.sha }}"
+          IMAGE_LATEST="$REGISTRY/$ECR_REPOSITORY:latest"
+          docker build -t "$IMAGE_SHA" -t "$IMAGE_LATEST" ml/trainer/
+          echo "image=$IMAGE_SHA" >> "$GITHUB_OUTPUT"
+
+      # Scans the base image's OS packages and installed Python packages,
+      # which the dependency scan in test-trainer (requirements.txt only,
+      # not what actually ended up in the image) does not cover.
+      - name: Snyk container scan
+        continue-on-error: true
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: |
+          snyk container test "${{ steps.image.outputs.image }}" \
+            --file=ml/trainer/Dockerfile --severity-threshold=high
+
+      - name: Push images
+        env:
+          REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+        run: |
+          docker push "${{ steps.image.outputs.image }}"
+          docker push "$REGISTRY/$ECR_REPOSITORY:latest"
+
+  test-inference:
+    needs: changes
+    if: needs.changes.outputs.inference == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: ml/inference/requirements.txt
+
+      - name: Install dependencies
+        working-directory: ml/inference
+        run: pip install -r requirements.txt
+
+      # No test suite yet (app.py has no DB/MLflow-independent logic to
+      # test without a live model), so this is a syntax/import check: it
+      # fails fast on anything that would otherwise only surface as a
+      # CrashLoopBackOff after deploy.
+      - name: Import check
+        working-directory: ml/inference
+        run: python -c "import app"
+
+      - name: Install Snyk CLI
+        uses: snyk/actions/setup@master
+
+      - name: Snyk dependency scan
+        working-directory: ml/inference
+        continue-on-error: true
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: snyk test --severity-threshold=high --file=requirements.txt --package-manager=pip
+
+      - name: Snyk Code scan
+        working-directory: ml/inference
+        continue-on-error: true
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: snyk code test --severity-threshold=high
+
+  build-inference:
+    needs: test-inference
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+
+    concurrency:
+      group: ml-inference-${{ github.ref == 'refs/heads/main' && 'production' || 'development' }}
+      cancel-in-progress: false
+
+    env:
+      ECR_REPOSITORY: astra-eks-${{ github.ref == 'refs/heads/main' && 'production' || 'development' }}-ml-inference
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ github.ref == 'refs/heads/main' && vars.OIDC_ROLE_PRODUCTION || vars.OIDC_ROLE_DEVELOPMENT }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Login to ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Install Snyk CLI
+        uses: snyk/actions/setup@master
+
+      # Only :<sha>, no :latest: this repository stays IMMUTABLE (unlike
+      # ml-trainer), since the Inference API deploys like the web app - a
+      # long-running Deployment pinned to a specific tag via a GitOps commit
+      # (deploy-inference below), not a CronJob pulling :latest on its own
+      # schedule.
+      - name: Build image
+        id: image
+        env:
+          REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+        run: |
+          IMAGE="$REGISTRY/$ECR_REPOSITORY:${{ github.sha }}"
+          docker build -t "$IMAGE" ml/inference/
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+
+      - name: Snyk container scan
+        continue-on-error: true
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: |
+          snyk container test "${{ steps.image.outputs.image }}" \
+            --file=ml/inference/Dockerfile --severity-threshold=high
+
+      - name: Push image
+        run: docker push "${{ steps.image.outputs.image }}"
+
+  deploy-inference:
+    needs: build-inference
+    runs-on: ubuntu-latest
+    # Mirrors web-app-deploy.yml's production approval gate - a main push
+    # pauses here until someone approves.
+    environment: ${{ github.ref == 'refs/heads/main' && 'production' || 'development' }}
+
+    steps:
+      - name: Checkout GitOps repo
+        uses: actions/checkout@v7
+        with:
+          repository: alexongmac/ASTRA_argocd
+          ref: ${{ github.ref == 'refs/heads/main' && 'main' || 'develop' }}
+          token: ${{ secrets.GITOPS_REPO_TOKEN }}
+
+      - name: Install yq
+        uses: mikefarah/yq@v4.54.3
+        with:
+          cmd: yq --version
+
+      - name: Update image tag
+        env:
+          IMAGE: ${{ needs.build-inference.outputs.image }}
+        run: |
+          yq -i "select(.kind == \"Deployment\").spec.template.spec.containers[].image = \"${IMAGE}\"" \
+            "envs/${ENVIRONMENT}/ml-inference/deployment.yaml"
+
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add "envs/${ENVIRONMENT}/ml-inference/deployment.yaml"
+          git commit -m "Deploy ml-inference ${{ github.sha }} to ${{ env.ENVIRONMENT }}" || exit 0
+          git push
+
+  test-drift-monitor:
+    needs: changes
+    if: needs.changes.outputs.drift-monitor == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: ml/drift-monitor/requirements.txt
+
+      - name: Install dependencies
+        working-directory: ml/drift-monitor
+        run: |
+          pip install -r requirements.txt
+          pip install pytest==8.3.4 moto[s3]==5.0.26
+
+      - name: Run tests
+        working-directory: ml/drift-monitor
+        run: pytest tests/ -v
+
+      - name: Install Snyk CLI
+        uses: snyk/actions/setup@master
+
+      - name: Snyk dependency scan
+        working-directory: ml/drift-monitor
+        continue-on-error: true
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: snyk test --severity-threshold=high --file=requirements.txt --package-manager=pip
+
+      - name: Snyk Code scan
+        working-directory: ml/drift-monitor
+        continue-on-error: true
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: snyk code test --severity-threshold=high
+
+  build-drift-monitor:
+    needs: test-drift-monitor
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+
+    concurrency:
+      group: ml-drift-monitor-${{ github.ref == 'refs/heads/main' && 'production' || 'development' }}
+      cancel-in-progress: false
+
+    env:
+      ECR_REPOSITORY: astra-eks-${{ github.ref == 'refs/heads/main' && 'production' || 'development' }}-ml-drift-monitor
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ github.ref == 'refs/heads/main' && vars.OIDC_ROLE_PRODUCTION || vars.OIDC_ROLE_DEVELOPMENT }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Login to ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Install Snyk CLI
+        uses: snyk/actions/setup@master
+
+      # Only :<sha>, no :latest: same reasoning as ml-inference - this
+      # deploys as a long-running Deployment pinned via a GitOps commit, not
+      # a CronJob pulling :latest.
+      - name: Build image
+        id: image
+        env:
+          REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+        run: |
+          IMAGE="$REGISTRY/$ECR_REPOSITORY:${{ github.sha }}"
+          docker build -t "$IMAGE" ml/drift-monitor/
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+
+      - name: Snyk container scan
+        continue-on-error: true
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: |
+          snyk container test "${{ steps.image.outputs.image }}" \
+            --file=ml/drift-monitor/Dockerfile --severity-threshold=high
+
+      - name: Push image
+        run: docker push "${{ steps.image.outputs.image }}"
+
+  deploy-drift-monitor:
+    needs: build-drift-monitor
+    runs-on: ubuntu-latest
+    environment: ${{ github.ref == 'refs/heads/main' && 'production' || 'development' }}
+
+    steps:
+      - name: Checkout GitOps repo
+        uses: actions/checkout@v7
+        with:
+          repository: alexongmac/ASTRA_argocd
+          ref: ${{ github.ref == 'refs/heads/main' && 'main' || 'develop' }}
+          token: ${{ secrets.GITOPS_REPO_TOKEN }}
+
+      - name: Install yq
+        uses: mikefarah/yq@v4.54.3
+        with:
+          cmd: yq --version
+
+      - name: Update image tag
+        env:
+          IMAGE: ${{ needs.build-drift-monitor.outputs.image }}
+        run: |
+          yq -i "select(.kind == \"Deployment\").spec.template.spec.containers[].image = \"${IMAGE}\"" \
+            "envs/${ENVIRONMENT}/ml-drift-monitor/deployment.yaml"
+
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add "envs/${ENVIRONMENT}/ml-drift-monitor/deployment.yaml"
+          git commit -m "Deploy ml-drift-monitor ${{ github.sha }} to ${{ env.ENVIRONMENT }}" || exit 0
+          git push

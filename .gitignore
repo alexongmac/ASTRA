@@ -70,3 +70,4 @@ grafana-backup.db*
 # Python bytecode (the Lambda functions in lambda/ are run and tested locally)
 __pycache__/
 *.pyc
+.pytest_cache/
