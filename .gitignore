@@ -63,4 +63,11 @@ lambda/layer/
 *.csv
 
 # migrations/*.sql are tracked schema/seed scripts, not throwaway dumps
-!migrations/*.sql
+!migrations/*.sqlgrafana-backup.db
+grafana-backup.db*
+grafana-backup.db*
+
+# Python bytecode (the Lambda functions in lambda/ are run and tested locally)
+__pycache__/
+*.pyc
+.pytest_cache/

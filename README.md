@@ -3,6 +3,16 @@
 Working commands for the development and production clusters. Run everything
 from the repo root unless a section says otherwise.
 
+### The actual launch order
+
+1. terraform apply → VPC, EKS, nodes, cert, WAF, IAM, pod identity
+2. kubectl apply -k bootstrap/argocd-install/ → ArgoCD
+3. kubectl apply bootstrap/astra-project.yaml → AppProject
+   kubectl apply bootstrap/traefik-app-ENV.yaml → Traefik + IngressClass
+   kubectl apply bootstrap/root-app-ENV.yaml → Applications/
+   kubectl apply bootstrap/root-app-ENV-env.yaml → Applications/ENV/
+4. ArgoCD syncs web-app-ENV → reads envs/ENV/web-app/ → app runs
+
 ### One-time setup, after provider.tf changes
 
 terraform init -reconfigure
@@ -163,6 +173,12 @@ curl -s https://www.amazontrust.com/repository/AmazonRootCA1.pem > certs/AmazonR
 
 chmod 600 certs/nodered-bridge.key
 ls -l certs/
+
+### Scaling nodes to require capacity
+
+aws autoscaling set-desired-capacity --region us-east-1 \
+ --auto-scaling-group-name eks-astra-eks-development-nodes-22d0fde4-b43e-fc99-55cf-f98fb2be5c2f \
+ --desired-capacity 7
 
 ### Kyverno policy reports
 
@@ -341,18 +357,6 @@ kubectl describe polr <uid> -n kube-system
 
 kubectl describe polr 6d200205-b172-46c8-b8e9-1c92f228ff70 -n kube-system
 
-### Install ArgoCD
-
-Run from the repo root. The `-upgrade` and `-reconfigure` flags are only needed
-on a first run or after the backend changes; a normal `terraform init` is enough
-otherwise.
-
-terraform init -upgrade -backend-config="key=astra/development.tfstate" -reconfigure
-
-terraform plan -var-file="envs/development.tfvars" -target="helm_release.argocd"
-
-terraform apply -var-file="envs/development.tfvars" -target="helm_release.argocd"
-
 ### Bootstrap the astra AppProject, Traefik and the root Applications
 
 Once ArgoCD itself is running, apply four manifests from the ASTRA_argocd
@@ -438,5 +442,93 @@ Disable self-heal first, apply the change, then trigger a sync. Re-enable
 self-heal afterwards, or ArgoCD will revert the change on its next pass.
 
 kubectl patch application <applications> -n argocd --type merge -p '{"spec":{"syncPolicy":{"automated":{"selfHeal":false}}}}'
+
 kubectl apply -f <manifest file>.yaml
 kubectl patch application <applications> -n argocd --type merge -p '{"operation":{"sync":{}}}'
+
+### Web Applications after CI/CD
+
+Make ArgoCD pick it up. Only needed if it still shows the old tag:
+
+kubectl -n argocd annotate app web-app-development argocd.argoproj.io/refresh=hard --overwrite
+
+Watch rollout
+
+kubectl config current-context # must be astra-eks-development-cluster
+kubectl -n web-app rollout status deploy/astra-web-app
+kubectl -n web-app get pods
+
+Restart without a new image. This only helps if the tag didn't change, and it won't pick up code changes:
+
+kubectl -n web-app rollout restart deploy/astra-web-app
+
+### ArgoCD OutofSync
+
+kubectl config current-context
+kubectl get app astra-root-development -n argocd -o json
+
+If a child resource is OutOfSync but a sync succeeds and changes nothing, and
+the only diff ArgoCD reports is `labels: null`, that is a comparison artifact,
+not drift. ArgoCD strips its own `argocd.argoproj.io/instance` tracking label
+(named by `application.instanceLabelKey` in `argocd-cm`) from the desired
+manifest before diffing. On a resource whose only label is that one, stripping
+it leaves an empty map that serialises as `null`, which never equals the live
+object's absent key. The fix is to declare any real label in git — the four
+child Applications and the ClusterIssuer in `Applications/` carry
+`app.kubernetes.io/part-of: astra` for exactly this reason.
+
+### Setting up discord
+
+Step 1 — Create the Discord webhook
+In Discord, on a server where you have Manage Webhooks:
+
+Create a channel, e.g. #astra-alerts
+Channel name → Edit Channel → Integrations → Webhooks → New Webhook
+Name it Alertmanager
+Copy Webhook URL
+
+Step 2 — Put the URL in a Kubernetes secret
+Run this yourself and paste your own URL in place of the placeholder:
+
+kubectl create secret generic alertmanager-discord \
+ -n monitoring \
+ --from-literal=webhook-url='https://discord.com/api/webhooks/YOUR/URL_HERE'
+
+Verify it exists without printing the value:
+
+kubectl get secret alertmanager-discord -n monitoring
+
+### Credentials for astra-prom.sctp-sandbox.com
+
+kubectl get secret -n monitoring monitoring-basic-auth \
+ -o jsonpath='{.data.username}' | base64 -d ; echo
+
+kubectl get secret -n monitoring monitoring-basic-auth \
+ -o jsonpath='{.data.password}' | base64 -d ; echo
+
+### Checking on Promtail
+
+# Health
+
+kubectl get ds -n monitoring promtail
+
+# Its own logs
+
+kubectl logs -n monitoring -l app.kubernetes.io/name=promtail --tail=20
+
+### Send failures only — this is the one that matters
+
+kubectl logs -n monitoring -l app.kubernetes.io/name=promtail --tail=200 \
+ | grep -iE 'error sending|429|final error|context deadline'
+
+### Update web-application after edit
+
+kubectl -n argocd annotate app web-app-development argocd.argoproj.io/refresh=hard --overwrite
+kubectl -n web-app rollout status deploy/astra-web-app
+
+### self-healing test
+
+Self-healing (about 1 minute): delete one web-app pod and watch Kubernetes replace it while the site keeps working.
+
+kubectl delete pod -n web-app <one astra-web-app pod>
+kubectl get pods -n web-app -w
